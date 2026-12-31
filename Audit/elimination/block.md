@@ -1,0 +1,95 @@
+# elimination/block.py
+
+This file eliminates the unknowns of one block. The block is a sum of Hermitian matrices F_i, the *leaves*, which are read from files. It plans the order, loads the leaves ahead of time, calls `eliminate_fronts` (`elimination/numeric.py:103`), and collects the result: a whole number n of negative pivots and a matrix S on the *kept* unknowns, the *root* of the block.
+The only caller is `count/tree_stage.py:194`. From there the root goes to `assembly/final_system.py`, and the record of the fronts to the later tests.
+Read a second time on 29 December 2026: every section against the source, the arguments done again, the suppliers at their lines. Not checked: the contracts of `eliminate_fronts`, `pack_form` and `symbolic_fronts` are used here as their pages state them; no program was run; no data file was opened, and what is said about the data is taken from `LIMITS.md`, section 0.
+**A block in parts.** The cells of a block can be cut into parts. Each part is computed alone, down to matrices that wait for other parts. A last call, the *top*, reads these and does the rest.
+**Notation.** `:206` is line 206 of this file. "N1" and the like are entries of `Audit/Common/Assumptions.md`, section 8. *Front*, *pivot*, *complement*, *stored form*, *checksum* and *place* are explained on the page of `elimination/numeric.py`. A[x] = x\*Ax. d = `delta`.
+**Failures.** Every failed test here ends the piece of work: no result.
+**Streams.** Six threads read leaves; each has a stream of its own (`:271-275`). On these streams matrices are only copied, and triangles are unfolded with library operations. No kernel there writes the fault word. All other work runs on the main stream.
+
+## `full_from_lower` (lines 42-73)
+
+Exact. The input is a list v of numbers and a whole number n ≥ 0. The output is a new n×n matrix A on the wanted device, of the type of v: for i ≥ j it has A_ij = v_(i(i+1)/2 + j), counted from 0, and for i < j it has A_ij = conj(A_ji). So A is Hermitian if the diagonal in v is real. **The diagonal is copied as it stands, also an imaginary part that is not 0.** Nothing is rounded; an entry that is not finite is copied like any other. *Test `:52`: v has one dimension and exactly n(n+1)/2 entries.* The caller calls it once for the high words and once for the low words. So a wrong length of either list stops the program. The conjugate is formed by 0 − (imaginary part); this is exact, and it only avoids a negative zero. The work is done in strips of rows; the strips are disjoint and cover all rows, and the second pass reads only places below the diagonal, which it does not change. For n = 0 the result is an empty matrix. Positions are formed with 64-bit whole numbers. It calls no kernel of the program, so it cannot write the fault word; the remark on streams above rests on this. **Used by.** `:286` (on the card, on the stream of a thread) and `:292` (on the host). Only the lower triangle matters later (`elimination/kernels/factor.cu:333-372`, `elimination/stored_forms.py:273`); the upper one can only change exponents. That the diagonal is real is a question for `eliminate_block`. **Open.** Nothing.
+
+## `part_of_fronts` (lines 76-101)
+
+Exact, in whole numbers. For each front it gives the number a of a part if **all leaves below this front belong to cells of part a** and the front is not the last one; else it gives −1. "Below" means: parts of the front, or of a front that it takes in, and so on. Assumptions: the parts have no common cell (*test `:86`; it also refuses a cell that stands twice in one part*); each leaf belongs to a cell of some part (*an unknown cell raises an error at `:94`: no result*); a front takes in only earlier fronts (*supplier: conclusion 3 of `symbolic_fronts` on `Audit/elimination/symbolic.md`; tested after the run, `assembly/index_checks.py:1654`*). It follows, by induction over the fronts:
+1. The lists `:240` of the parts and of the top are disjoint and together have every front exactly once. The last front is always in the top.
+2. If a front lies in part a, then so does every front below it. So a part needs nothing from outside, and only the top reads complements of other calls.
+
+**Used by.** `:238`. The caller uses 1 and 2; that nothing is done twice or left out is tested once more at `:391-393`. **Open.** Nothing.
+
+## `free_pivot_counts` (lines 144-149)
+
+Exact, in whole numbers. For each front it gives the number of its pivots whose entry in `stage` is not 1. In block 0 these would be the free unknowns; but the program writes the stage 1 for every unknown (`cells/block_zero.py:379`), so all counts are 0. Assumptions: `rank` gives different places to different unknowns, and −1 to a number that does not occur (*supplier: conclusion 1 of `symbolic_fronts` on `Audit/elimination/symbolic.md`*); `stage` has an entry for each number up to the largest one (*caller: `count/tree_stage.py:185`, the list of the index; a list that is too short raises an error*). **Used by.** `:213`, only if `stage` is given, so only for block 0. The numbers go to `elimination/numeric.py:366-372` and there only into two fields of the record, `neg` and `neg_over_free`. No test and no bound uses them, so a wrong count would do no harm. **Open.** Nothing.
+
+## `eliminate_block` (lines 182-409)
+
+**Assumes.** Let i run over the leaves.
+- `leaves` is a list of triples (cell, key, numbers of the unknowns). In each leaf the numbers are different; the tree has each cell with leaves exactly once; each kept unknown is given once and occurs in some leaf. *Tests `elimination/symbolic.py:48, 50, 90, 118`, called at `:206` before a leaf is read.* The tree itself is a proposal: every tree that passes gives a right elimination, by conclusions 1 to 5 of `symbolic_fronts` (`Audit/elimination/symbolic.md`). If no front is formed, which needs a single leaf with all its unknowns kept, `elimination/numeric.py:377` stops: no result. *All conditions on the order are tested again after the run (`assembly/index_checks.py:680, 881`).*
+- The numbers of the unknowns are ≥ 0. `symbolic_fronts` needs this and does not test it: a negative number would be counted from the end of a list. *Caller: `block_call` (`Audit/count/tree_stage.md`), with the makers of the numbers. For l ≥ 1 these are `block_numbering`, conclusion 4 (`Audit/cells/skeleton.md`), and `add_columns`, conclusion 1 (`Audit/cells/columns.md`); for block 0 `RealBlockZero.build`, conclusion 1 (`Audit/cells/block_zero.md`).*
+- **`read_leaf(i)` gives leaf i**: two lists of doubles, the lower triangles of matrices H_i and L_i of the order of this leaf, and two counts. F_i is the Hermitian matrix with the lower triangle of H_i + L_i. *Caller: `count/tree_stage.py:186`; contract of `tree_leaf_reader` there.* Several threads call it at the same time; the same contract allows this.
+  - *The order is right:* test `elimination/numeric.py:183`, or for a packed leaf `elimination/stored_forms.py:642`.
+  - *The words are finite:* test `elimination/kernels/factor.cu:358-360, 369`, or for a packed leaf `elimination/kernels/factor.cu:130`.
+  - *The type fits to `cx`:* test `elimination/numeric.py:183`. For a packed leaf nobody tests it here. *Caller: the leaf stage writes real pairs for block 0 and complex pairs for the others: `CellLeaves.run`, conclusion (f), on `Audit/cells/block_leaves.md`.*
+- **The diagonal of each leaf is real.** *For a leaf that is not packed: test `elimination/kernels/factor.cu:359`.* **For a packed leaf there is no test when it is packed.** Later only the dense way tests the diagonal of the sum of a front with pivots (`elimination/factor.py:1191-1193`); the packed way does not. *Caller: in block 0 all leaves are real matrices. In the others only leaves with the key "C" are packed (`count/tree_stage.py:162`). They come from `congruence_pair` (`cells/block_zero.py:202-243`), called at `cells/block_leaves.py:376`. The page of `cells/block_zero.py` concludes for it, and the page of `cells/block_leaves.py` for the written leaf, that the diagonal is real.*
+- `packed(i)` chooses the route of leaf i. Any answer is right.
+- 0 < d ≤ 10⁻⁹. *Test `elimination/numeric.py:108`.* The caller gives the double next to 10⁻¹⁹ (`count/tree_stage.py:26`).
+- The arena is empty and has no open journal. *Test `:216`.* There is one card. *Test `driver/worker.py:282-288` with the plan `driver/stages.py:51-53`.*
+- *With parts:* all calls for the block get the same `leaves`, `tree`, `kept`, `stage`, `parts`, d, and the same matrices. `part_results` has the results of part 0, 1, … in this order. `handed_dir` has the files that these calls wrote. *Caller: `count/tree_stage.py:287-308`; the number of results is tested at `:243`; the digest of each file is compared when it is linked (`count/tree_stage.py:301`).* For blocks 0 to 99 the page of that file concludes it, and that all calls use the same list of leaves (conclusion 4 of `index_of_block`). For blocks from 100 on it can be false (see Why). This data has none. *Taken for granted ([glue]: `Audit/Common/Assumptions.md`, section 8, N27).*
+- *Global values.* The contract of `eliminate_fronts` reads `COLUMN_RULE`; it is set here (`:209, 211`). The setting of the memory of the card (`:224`) is needed for memory only.
+- **The contract of `eliminate_fronts`, with its [warning]** on the number of parts (see Open). It also asks that no failure report is lost: *by reading, `Audit/Common/Assumptions.md`, section 8, N27 (e)*. It asks at most 65,536 rows in one pass: for blocks a later test gives it (`checks/clauses.py:906-913`).
+
+**Concludes.** Outputs: the returned values; with a part, files `complement_g` in `handed_dir`; samples in `dump_dir`; the list `COLUMN_RULE`; `arena.peak`; both fault words (cleared at `:219`, 0 at the end); the field `when_full` of the arena (`elimination/numeric.py:156`), and with `card_gb` also its fields `cap` and `hold`. The room of the root is given back (`:401`). With `card_gb` the memory of the card is taken for this process, and the emptying of its cache is switched off for the rest of the process (`elimination/numeric.py:41-54`).
+
+*Whole block (no `part`), or `part` = "top".* Three tables are returned: the arrays of the root, its numbers, the record.
+1. **The inequality (E).** Let x be any vector with one entry for each unknown that occurs in some leaf of the block: real if `cx` = 0, complex if `cx` = 1. There are n linear functionals c_1, …, c_n and numbers g_p > 0 with
+
+   Σ_i F_i[x] + Σ_(j ≤ n) |c_j(x)|² ≥ Σ_(p not kept) g_p·|x_p|² + S[x kept].
+
+   n is `n_neg`. For the top, i runs over all leaves of the block, also those of the parts. The size of g_p is on the page of `elimination/numeric.py`. If nothing is kept, S is the empty form.
+2. S is a stored form, copied word for word. Row j belongs to entry j of `kept`. Its losses are finite and > 0. **It is real if `cx` = 0 and complex if `cx` = 1**, and its panels have 3(cx+1) words for each place, from which `relabel_form` reads the type (`elimination/stored_forms.py:646`). The whole numbers on its diagonal are real. *(Conclusion 4 of `eliminate_fronts`; the copy is made at `:399, 402-403`.)* The caller gives `cx` = 0 for block 0 and 1 for the others (`count/tree_stage.py:194`, `cells/block_leaves.py:584, 601`).
+   *The numbers of the root* (`:404-405`) are all entries of `block_data`, unchanged, and four more: `kept`, `n_neg`, `n_neg_leaves`, `n_free_leaves`. An entry of `block_data` with one of these four names would be overwritten; the record that the caller gives has none (`cells/block_leaves.py:580-583, 599-600`). For a part `block_data` is not used.
+3. The record has each front exactly once, in order: number, order, pivots, negative pivots, loss, shift, margin. *Test `:391`.* Its negative pivots add up to n. *Test `:395`.* Each leaf was read exactly once. *Tests `:373, 392`.* `sur` is the largest loss of all fronts of all calls. `passes` has the number of fronts and the largest order. The fronts are the result of `symbolic_fronts` for the arguments `leaves`, `tree`, `kept`, `stage` of this call, unchanged, with its other options at their default (`:205-206`). So whoever calls it again with the same four gets the same fronts (its conclusion 7). `assembly/index_checks.py:690` does this with the lists that the caller stores.
+4. `n_neg_leaves` and `n_free_leaves` are the sums of the two counts of `read_leaf`. *Tests `:336, 396`.* With the only `read_leaf` they are 0 by construction, so they show nothing.
+5. `largest` and `neg_over_free` in the record of a top call belong to its own fronts only; they are not joined with those of the parts. The caller does not use them.
+
+*One part, `part` = a.* Two tables are returned. The inequality (E) holds with the leaves of part a on the left, and on the right with the sum of S_g over the fronts g of this part whose next front is in the top. S_g stands exactly in the file `complement_g` and in the returned arrays and numbers; an empty complement is `None`. The record has the fronts of this part. No loss is compared with the shift here; the caller does it after joining.
+
+*Branches.* Covered: real and complex; `stage` given or not (it only orders the pivots); leaves as triangles; leaves packed or not; a leaf unfolded on the card or, if the card is full, on the host. Not reached: leaves as saved forms, as pieces, or as full matrices (`:294-312`), and a leaf without low words (`:342, 362-365`). Reason: `read_leaf` gives triangles whenever the file has them, always with low words, and the leaf stage stores every square pair as triangles (`cells/block_leaves.py:814-819`).
+
+**Computes.** *Exact object:* the sum of the F_i and its Schur complement on the kept unknowns. Steps with rounding are only in `pack_form` and `eliminate_fronts`.
+- `symbolic_fronts` makes the fronts. `COLUMN_RULE` is set: the last `n_columns` places are data columns, with least exponent −5; without columns no place is.
+- *Loading a leaf* (`load`, `:324-366`). Threads read ahead. The leaves are asked for in exactly the order in which they were planned (*test `:334`*). `full_from_lower` unfolds the triangles. The thread waits until its stream is done (`:287`), and the arrays are then registered for the main stream (`:356-358`; *specification: N1*). If the card has no memory for it (`:288`), nothing of the failed attempt is used: the triangles are unfolded anew on the host (`:290-292`).
+- *A leaf with `packed(i)`* (`:340-348`) is first made a stored form with the numbers 0, …, n_i−1. Its form is ≤ F_i, with losses at most about n_i(cx+1)·2⁻⁹² in the scale of each row. Both fault words are read before it is used (`:345`). The arrays that a thread made for this leaf are not registered for the main stream, because `:356-358` is not reached for them; this is harmless, since `:346` waits for the whole card before they are given up at `:347`. `relabel_form` later gives it its right places without rounding (`elimination/numeric.py:179`). While it is packed, `COLUMN_RULE` is asked with the wrong numbers 0, …, n_i−1; this changes only exponents.
+- *Top:* the complement of front g is read back from its file; its losses are tested again (`elimination/stored_forms.py:956`), and its checksum is compared when it is added (`elimination/numeric.py:247`, `elimination/factor.py:1145`).
+- *Joining* (`:380-389`): counts are added, losses joined by the maximum, lists put together. A loss that is not a number cannot occur, by the contract of `eliminate_fronts`.
+
+**Why.** For a whole block this is (E) of `eliminate_fronts`, since a packed leaf is ≤ F_i. For parts: by `part_of_fronts` each front is done in exactly one call. A front whose complement leaves its part has its next front in the top, and this front takes it in once. So the sum of the inequalities of all calls has each S_g once on each side, and it cancels. The counts add.
+
+*The parts belong to this block.* The caller reads the number of the block from the name of a part with two digits only (`count/tree_stage.py:245`). So a part of block 100 is computed as a part of block 10 and handed to the top of block 100. Here nothing notices it if the fronts of the parts have the same numbers and the complements the same unknowns (*only tests: `:247, 391`, `elimination/numeric.py:282`*). *Example:* unknowns x₁, x₂, w; in block 10 both parts are [[1, ½], [½, 1]]; in block 100 part 0 is [[−1, ½], [½, 1]]. The right number for block 100 is 1, the program returns 0. (With so few unknowns a part does no front of its own, `elimination/symbolic.py:72`, and the top reads the right leaves. So add to each part 1498 more unknowns with the identity matrix; then x₁ and x₂ are eliminated in the parts.) *Who relies on it:* `run` in `count/tree_stage.py`, then the final count. *Certified run:* no, on this data: the blocks are 0 to 78 (`LIMITS.md`, section 0; `Audit/Common/Assumptions.md`, section 8, N27). It would need blocks from 100 on, one of them cut into parts. No line tests the number of blocks for this. The cause belongs to the page of `count/tree_stage.py`.
+
+**Used by.** `count/tree_stage.py:194`, in `block_call`; from there `run` (`count/tree_stage.py:285, 305`) and `part_run` (`count/tree_stage.py:249`).
+
+**Open.**
+- **[warning]** The number of parts of one front (`LIMITS.md`, row 24). It is at most the number of leaves of the block, so at most 44,716 on this data, far below 2²⁰. Only a test for other data is missing.
+
+## Other functions
+
+| function | lines | kind | one line |
+|---|---|---|---|
+| `LowerTriangles` | 30-32 | glue | name for a leaf given by two lists and its order |
+| `host_array` | 35-39 | glue | the same numbers as an array on the host |
+| `handed_on` | 104-121 | glue | splits the data of the complements of a part into arrays and numbers for the store |
+| `taken_over` | 124-141 | glue | the reverse of `handed_on`; both only move values, whole numbers and doubles stay exact |
+| `dense_limit` | 152-155 | glue | up to which order a front goes the dense way, from the memory of the card, at most 30,000 or 42,000; it only chooses the route; if the memory is too small it raises an error |
+| `dense_front_sample` | 158-179 | glue | says which fronts are written out as samples |
+| `dense_front_sample.write` | 166-177 | glue | writes one front, its factor and its complement for `checks/fronts_stage.py`; no bound rests on it |
+| `eliminate_block.external` | 246-252 | glue | reads the complement of front g of a part; described above |
+| `eliminate_block.finished` | 256-260 | glue | writes the complement of front g; described above |
+| `eliminate_block.big` | 266-267 | glue | whether a leaf has more than 3000 unknowns |
+| `eliminate_block.worker_stream` | 271-275 | glue | the stream of the present thread |
+| `eliminate_block.fetch` | 277-312 | glue | reads a leaf and unfolds or copies it; waits until its stream is done |
+| `eliminate_block.squared_orders_of_big` | 321-322 | glue | a size that limits how much is read ahead |
+| `eliminate_block.load` | 324-366 | part of `eliminate_block` | hands leaf i to `eliminate_fronts`; described under Computes |

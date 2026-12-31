@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Compare the list of functions, the pages and the Lean files, and write FUNCTIONS.md.
+
+  ./check                        without the program
+  ./check --program FOLDER       FOLDER is the program folder `nsorbit`; also tests checksum, line numbers, copied text
+  ./check --read FILE:FUNCTION   the second reader notes that this function is read (kept in reviewed.json;
+                                 the note is void as soon as the section or the Lean text changes)
+                                 For a theorem of shared.json: PAGE:NAME, for example Common/CellForm:rows. Its Lean
+                                 text is the theorem's file and the files that say what it means (see shared_mark)
+  --all                          print every problem, not only the first ten of each kind
+
+It reads text only. It does not run Lean, does not compare a definition with the program, and does not follow
+such remarks from a called function to its callers. It follows the names in the Lean text from each contract to the
+placeholders and to the files of Support/ below it."""
+import ast, collections, hashlib, json, os, re, sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+NEEDS_THEOREM = ("contract", "short contract")
+KINDS = NEEDS_THEOREM + ("exact", "rounded operation")
+FORBIDDEN = r"\b(sorry|sorryAx|admit|axiom|native_decide|ofReduceBool|implemented_by|extern|unsafe|opaque|skipKernelTC)\b|\+native\b"
+problems = collections.OrderedDict()
+STEP = "one step in Lean, rest by hand"
+# Functions that functions.json plans as a whole ("lean": "yes") but whose theorem covers one step only, as their
+# pages say. They are counted as one step. For all others "lean": "part" in functions.json says it.
+ONE_STEP_TOO = {
+    ("holds/enclosures.py", "HoldErrors._majorants"): "all but the degree bound for |D_h|",
+    ("holds/enclosures.py", "HoldErrors._quadrature"): "all but the rounding of the samples, which is a hypothesis",
+    ("cells/suprema_stage.py", "charges_table"): "conclusion 3 for one cell, lines 74-90; not conclusions 1 and 4",
+}
+
+
+def problem(kind, text):
+    problems.setdefault(kind, []).append(text)
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def files(folder, ending):
+    return sorted(os.path.relpath(os.path.join(d, f), ROOT) for d, _, fs in os.walk(os.path.join(ROOT, folder))
+                  for f in fs if f.endswith(ending))
+
+
+def stem(path):
+    return os.path.splitext(path)[0]
+
+
+def lean_code(text):
+    """The Lean text without comments and strings."""
+    out, i, depth = [], 0, 0
+    while i < len(text):
+        two = text[i:i + 2]
+        if two == "/-":
+            depth += 1; i += 2
+        elif two == "-/" and depth:
+            depth -= 1; i += 2
+        elif depth:
+            out.append("\n" if text[i] == "\n" else ""); i += 1
+        elif two == "--":
+            i = text.find("\n", i); i = len(text) if i < 0 else i
+        elif text[i] == '"':
+            m = re.compile(r'"(\\.|[^"\\])*"', re.S).match(text, i)
+            i = m.end() if m else i + 1
+        else:
+            out.append(text[i]); i += 1
+    return "".join(out)
+
+
+def lean_names(code):
+    """Full names of the theorems and of the definitions; private ones do not count."""
+    theorems, others, stack = set(), set(), []
+    for line in code.split("\n"):
+        m = re.match(r"\s*(?:(?:noncomputable|public)\s+)*(namespace|section|mutual|end)\b[ \t]*([\w.«»]*)", line)
+        if m:
+            if m[1] != "end":
+                stack.append(m[2] if m[1] == "namespace" else None)
+            elif stack:
+                stack.pop()
+            continue
+        m = re.match(r"\s*(?:@\[[^\]]*\]\s*)*((?:(?:private|protected|noncomputable|partial|nonrec)\s+)*)"
+                     r"(theorem|lemma|def|abbrev|irreducible_def|structure|inductive)\s+([\w.«»']+)", line)
+        if m and "private" not in m[1]:
+            full = ".".join([s for s in stack if s] + [m[3]]).replace("«", "").replace("»", "")
+            (theorems if m[2] in ("theorem", "lemma") else others).add(full)
+    return theorems, others
+
+
+LIBRARIES = {"ATen", "c10", "torch", "opt_einsum", "numpy", "flint", "python", "Lib"}   # first folder of a file cited from the source of a library
+LEAN_WORD = re.compile(r"[^\W\d][\w'!?]*(?:\.[^\W\d][\w'!?]*)*")
+
+
+class LeanNames:
+    """What stands below a theorem: all declarations that are reached from it by the names in the Lean text.
+
+    A name is looked up as Lean does it: in the own namespaces, then in the opened ones. For `x.f`, where `x` is a
+    variable, each `T.f` counts whose `T` is a definition that is reached too. So a name too many is possible. A lemma
+    that a tactic finds without its name is not seen; instances are followed by the names in their type."""
+    START = re.compile(r"(?:@\[[^\]]*\]\s*)*((?:(?:private|protected|noncomputable|partial|nonrec|public)\s+)*)"
+                       r"(theorem|lemma|def|abbrev|irreducible_def|structure|inductive|class|instance)\b[ \t]*([\w.«»']*)")
+
+    def __init__(self, codes):
+        self.declared, self.variables, self.instances, self.below = {}, {}, [], {}
+        self.full, self.last = collections.defaultdict(list), collections.defaultdict(list)
+        modules = {stem(p[8:] if p.startswith("Support/") else p).replace("/", "."): p for p in codes}
+        imports = {p: [modules[m] for m in re.findall(r"(?m)^(?:public )?import\s+(\S+)", c) if m in modules]
+                   for p, c in codes.items()}
+        self.seen_from = {}
+        for p in codes:
+            todo, seen = [p], set()
+            while todo:
+                q = todo.pop()
+                if q not in seen:
+                    seen.add(q); todo += imports[q]
+            self.seen_from[p] = seen
+            self.read_file(p, codes[p])
+
+    def read_file(self, path, code):
+        spaces, opened, current, once = [], [[]], None, []
+        self.variables[path] = []
+        for line in code.split("\n"):
+            if line[:1] in ("", " ", "\t", "|", ")", "}"):
+                if current:
+                    current["text"] += "\n" + line
+                continue
+            current, m = None, re.match(r"(?:(?:noncomputable|public)\s+)*(namespace|section|mutual|end)\b[ \t]*([\w.]*)", line)
+            if m and m[1] == "end":
+                if spaces:
+                    spaces.pop(); opened.pop()
+                continue
+            if m:
+                spaces.append(m[2] if m[1] == "namespace" else ""); opened.append([])
+                continue
+            m = re.match(r"open (?:scoped )?([\w. ]*?)( in)?\s*(?:\(|$)", line)
+            if m:
+                if m[2]:
+                    once = m[1].split()
+                else:
+                    opened[-1] += m[1].split()
+                continue
+            if line.startswith("variable"):
+                self.variables[path].append(line)
+            m = self.START.match(line)
+            if m:
+                name = ".".join([s for s in spaces if s] + [m[3].replace("«", "").replace("»", "")]) if m[3] else ""
+                current = {"file": path, "name": name, "kind": m[2], "private": "private" in m[1], "text": line,
+                           "space": name.split(".")[:-1] if name else ".".join(s for s in spaces if s).split("."),
+                           "opened": [o for group in opened for o in group] + once}
+                once = []
+                if name:
+                    self.full[name].append(current); self.last[name.split(".")[-1]].append(current)
+                    if m[2] == "irreducible_def":
+                        self.full[name + "_def"].append(current)
+                if m[2] == "instance":
+                    self.instances.append(current)
+
+    def visible(self, d, path):
+        return d["file"] == path or not d["private"] and d["file"] in self.seen_from[path]
+
+    def names_in(self, d):
+        """The declarations that `d` names, and the endings `f` of all `x.f` that are not yet explained."""
+        if id(d) in self.below:
+            return self.below[id(d)]
+        text, found, endings = d["text"], [], set()
+        for line in self.variables[d["file"]]:
+            for group in re.findall(r"[({\[]([^(){}\[\]]*)[)}\]]", line):
+                names, _, kind = group.partition(":")
+                if any(re.search(r"(?<![\w.])%s(?!\w)" % re.escape(x), d["text"]) for x in names.split()):
+                    text += "\n" + kind
+        own = [".".join(d["space"][:i]) for i in range(len(d["space"]), -1, -1)]
+        places = [q + "." if q else "" for q in own + [(q + "." if q else "") + o for o in d["opened"] for q in own]]
+        for word in set(LEAN_WORD.findall(text)):
+            parts, hit, n = word.split("."), [], 0
+            for n in range(len(parts), 0, -1):
+                hit = next((h for q in places for h in [[x for x in self.full.get(q + ".".join(parts[:n]), ())
+                                                        if self.visible(x, d["file"])]] if h), [])
+                if hit:
+                    break
+            found += hit
+            endings |= set(parts[n:] if hit else parts[1:] or parts)
+        self.below[id(d)] = found, endings
+        return self.below[id(d)]
+
+    def reached(self, name):
+        seen, names, endings = {}, set(), collections.defaultdict(set)
+        todo = list(self.full[name])
+        while todo:
+            while todo:
+                d = todo.pop()
+                if id(d) in seen:
+                    continue
+                seen[id(d)] = d
+                if d["kind"] not in ("theorem", "lemma"):
+                    names.add(d["name"])
+                found, ends = self.names_in(d)
+                todo += found
+                for e in ends:
+                    endings[e].add(d["file"])
+                if d["name"]:
+                    short = d["name"].split(".")[-1]
+                    todo += [i for i in self.instances if short in LEAN_WORD.findall(re.split(r":=|\bwhere\b", i["text"])[0])]
+            todo = [d for e, paths in endings.items() for d in self.last.get(e, ()) if id(d) not in seen
+                    and d["name"].rpartition(".")[0] in names and any(self.visible(d, p) for p in paths)]
+        return seen.values()
+
+
+def sections(text):
+    """The page's sections: name -> (first line, last line, text)."""
+    out = {}
+    for part in re.split(r"(?m)^(?=## )", text)[1:]:
+        m = re.match(r"## `([^`]+)` \(lines? (\d+)(?:-(\d+))?\)[ \t]*$", part.split("\n")[0])
+        if m:
+            out[m[1]] = (int(m[2]), int(m[3] or m[2]), part)
+        elif part.startswith("## `"):
+            yield_bad.append(part.split("\n")[0])
+    return out
+
+
+def part_of_section(text, word):
+    m = re.search(r"\*\*%s\.?\*\*\.?(.*?)(?=\*\*(?:Assumes|Concludes|Computes|Why|Used by|Open)\.?\*\*|\Z)" % word, text, re.S)
+    return m[1].strip() if m else None
+
+
+def mark(section, lean):
+    return hashlib.sha256((section.strip() + "\n" + lean).encode()).hexdigest()[:16]
+
+
+args = sys.argv[1:]
+program = os.path.abspath(args[args.index("--program") + 1]) if "--program" in args else None
+listing = json.load(open(os.path.join(ROOT, "functions.json")))
+functions = {(r["file"], r["name"]): r for r in listing["functions"] if r["class"] in KINDS}
+all_names = {(r["file"], r["name"]): r for r in listing["functions"]}
+source_of = {}
+for r in listing["functions"]:
+    if source_of.setdefault(stem(r["file"]), r["file"]) != r["file"]:
+        problem("two source files with one name", r["file"])
+reviewed_path = os.path.join(ROOT, "reviewed.json")
+reviewed = json.load(open(reviewed_path)) if os.path.exists(reviewed_path) else {}
+
+# ---- pages and Lean files
+pages, theorems, definitions, lean_text, codes = {}, {}, {}, {}, {}
+for path in files("Audit", ".md"):
+    if path.startswith("Audit/Common/"):
+        continue
+    key, yield_bad = stem(path)[len("Audit/"):], []
+    if key not in source_of:
+        problem("page without a source file", path); continue
+    pages[key] = sections(read(os.path.join(ROOT, path)))
+    for h in yield_bad:
+        problem("heading not of the form  ## `name` (lines a-b)", "%s: %s" % (path, h))
+helpers = []
+for path in files("Audit", ".lean") + files("Support", ".lean"):
+    text = read(os.path.join(ROOT, path)); code = codes[path] = lean_code(text)
+    for i, line in enumerate(code.split("\n"), 1):
+        m = re.search(FORBIDDEN, line)
+        if m:
+            problem("forbidden word in Lean", "%s:%d: %s" % (path, i, m[0]))
+    if path.startswith("Audit/") and not path.startswith("Audit/Common/"):
+        key = stem(path)[len("Audit/"):]
+        if key not in source_of:
+            helpers.append(path); continue      # allowed below, if a Lean file with a source file in the same folder needs it
+        theorems[key], definitions[key] = lean_names(code)
+        lean_text[key] = text
+
+def imported(path, seen):
+    for m in re.findall(r"(?m)^import[ \t]+(Audit\.\S+)", codes[path]):
+        p = m.replace(".", "/") + ".lean"
+        if p in codes and p not in seen:
+            seen.add(p); imported(p, seen)
+    return seen
+
+
+needed = {k: imported("Audit/%s.lean" % k, set()) for k in theorems} if helpers else {}
+holds = collections.defaultdict(list)      # name of a function or of its contract -> helper files in which it stands
+for path in helpers:      # a helper file: Lean text for a function that does not stand in the file with the name of the source file
+    folder, own = os.path.dirname(path), imported(path, set())
+    near = [k for k, s in needed.items() if os.path.dirname("Audit/%s.lean" % k) == folder and (path in s
+            or any(p in s or p == "Audit/%s.lean" % k for p in own if os.path.dirname(p) == folder))]      # needed by such a file, or an example for one
+    if not near:
+        problem("Lean file without a source file, and no Lean file of its folder needs it", path)
+    proved, defined = lean_names(codes[path])      # a contract counts only if it is a theorem
+    for full in {n for n in defined if not n.endswith(".contract")} | {n for n in proved if n.endswith(".contract")}:
+        if any(full.startswith(k.replace("/", ".") + ".") for k in near):
+            holds[full].append(path)
+
+
+def lean_of(file, name):
+    """The Lean text that enters the mark: the file with the name of the source file, each helper file in which the
+    definition or the contract of this function stands, and all helper files that these files import.
+    Not in it: files of Audit/Common, which are shared."""
+    key = stem(file); full = key.replace("/", ".") + "." + name
+    more = set(holds.get(full, ())) | set(holds.get(full + ".contract", ()))
+    more = sorted((more | {q for p in more for q in imported(p, set())} | needed.get(key, set())) & set(helpers))
+    return lean_text.get(key, "") + "".join("\n" + read(os.path.join(ROOT, p)) for p in more)
+
+
+lean_tree = LeanNames(codes)
+
+# ---- one row per function
+rows = collections.defaultdict(list)
+wanted = list(functions) + [(source_of[k], n) for k in pages for n in pages[k] if (source_of[k], n) not in functions]
+for file, name in wanted:
+    key = stem(file)
+    section = pages.get(key, {}).get(name)
+    full = key.replace("/", ".") + "." + name
+    theorem = full + ".contract" in theorems.get(key, ()) or full + ".contract" in holds
+    below = lean_tree.reached(full + ".contract") if theorem else ()
+    waiting = sorted({d["name"][:-len(".placeholder")] for d in below if d["name"].endswith(".placeholder")})
+    old = sorted({os.path.basename(stem(d["file"])) for d in below if d["file"].startswith("Support/")})
+    if theorem and full not in definitions.get(key, ()) and full not in holds:
+        problem("theorem without a definition of the function in the same file or in a helper file", full)
+    listed = all_names.get((file, name))
+    kind = listed["class"] if listed else "not in the list"
+    if kind not in KINDS and section:
+        kind += ", with a section"
+    lines = "%d-%d" % section[:2] if section else "%d-%d" % tuple(listed["lines"])
+    if section and listed and list(section[:2]) != listed["lines"]:
+        problem("lines on the page differ from the list", "%s `%s`: %s, list %d-%d" % (file, name, lines, *listed["lines"]))
+    state, opened, note = "not done", "", False
+    step = bool(listed) and (listed.get("lean") == "part" or (file, name) in ONE_STEP_TOO)
+    if section:
+        why, opentext = part_of_section(section[2], "Why"), part_of_section(section[2], "Open")
+        to_write = bool(why and re.match(r"\W*To be written", why))
+        bad = re.findall(r"\[(hole|fault|no document)\]", opentext or "")
+        if not bad and "**Not in Lean.**" in section[2]:
+            bad = ["marked as not in Lean"]
+        opened = ", ".join("%d %s" % (n, w) for w, n in collections.Counter(bad).items())
+        note = reviewed.get("%s:%s" % (file, name)) == mark(section[2], lean_of(file, name))
+        if theorem:
+            state = ("theorem, second reading missing" if not note else STEP if step else "proved here except for placeholders" if waiting
+                     else "proved here except for points not in Lean" if opened else "proved here")
+        elif kind == "exact" and note and not opened:
+            state = "read"
+        elif why and not to_write:
+            state = "page with a proof by hand, no Lean"
+        else:
+            state = "page only"
+        if kind.startswith(NEEDS_THEOREM):
+            if opentext is None:
+                problem("contract section without the part Open", "%s `%s`" % (file, name))
+        if not theorem and not to_write and listed and kind != "rounded operation" and listed.get("lean", "no") != "no":
+            problem("Lean is planned and there is no theorem yet", "%s `%s`" % (file, name))
+    elif theorem:
+        problem("theorem without a section on the page", full); state = "theorem without page"
+    shown = state
+    if state == STEP:
+        shown = STEP + ("; except for " + ", ".join("`%s`" % w for w in waiting) if waiting else "") + ("; points not in Lean" if opened else "")
+    elif waiting:
+        shown = ("proved here " if note else state + "; ") + "except for " + ", ".join("`%s`" % w for w in waiting)
+        shown += " and points not in Lean" if note and opened else ""
+    if listed and (listed.get("glue") or listed.get("lean") == "no"):
+        continue  # glue is tested above like all others, but FUNCTIONS.md does not name it
+    rows[file].append((int(lines.split("-")[0]), name, lines, kind, "yes" if theorem else {"yes": "planned", "part": "planned for one step"}.get((listed or {}).get("lean"), "")
+                       if kind != "rounded operation" else "", state, opened, shown,
+                       ", ".join(old) if old else "none" if theorem else ""))
+for k in theorems:
+    known = {k.replace("/", ".") + "." + n + ".contract" for f, n in wanted if stem(f) == k}
+    for t in sorted(theorems[k] - known):
+        if t.endswith(".contract"):
+            problem("contract of a function that is in no list and on no page", t)
+
+# ---- theorems that belong to no source file (shared.json): arguments on pages of Audit/Common
+def shared_mark(t):
+    """What the reading mark of a shared theorem covers: the section of the page, the Lean file of the theorem, the
+    file that defines <name>_statement if there is one, and the files of the folders of the pages of shared.json that
+    this statement file (without one: the theorem's file) imports, directly or not. There the meaning of the statement
+    stands. Other proof files do not enter. None if there is no theorem yet."""
+    text = read(os.path.join(ROOT, "Audit", t["page"] + ".md"))
+    part = next((p for p in re.split(r"(?m)^(?=##+ )", text) if p.startswith(t["heading"] + " ")), None)
+    if part is None:
+        problem("shared theorem: heading missing on the page", "%s: %s" % (t["page"], t["heading"]))
+    full = t["page"].replace("/", ".") + "." + t["name"]
+    where = [d["file"] for d in lean_tree.full[full] if d["kind"] == "theorem" and d["file"].startswith("Audit/Common/")]
+    if not where:
+        return None
+    states = [d["file"] for d in lean_tree.full[full + "_statement"] if d["file"].startswith("Audit/Common/")]
+    meaning = {p for q in states or where for p in imported(q, {q}) if os.path.dirname(p) in page_folders}
+    paths = list(dict.fromkeys(where[:1] + states + sorted(meaning)))
+    return mark(part or "", "\n".join(read(os.path.join(ROOT, p)) for p in paths))
+
+
+shared, shared_path = [], os.path.join(ROOT, "shared.json")
+listed_shared = json.load(open(shared_path))["theorems"]
+page_folders = {"Audit/" + t["page"] for t in listed_shared}
+for t in listed_shared:
+    now = shared_mark(t)
+    waiting = sorted({d["name"][:-len(".placeholder")] for d in lean_tree.reached(t["page"].replace("/", ".") + "." + t["name"])
+                      if d["name"].endswith(".placeholder")}) if now else []
+    state = ("page with a proof by hand, no Lean" if not now else "theorem, second reading missing"
+             if reviewed.get("%s:%s" % (t["page"], t["name"])) != now else "proved here")
+    if not now:
+        problem("Lean is planned and there is no theorem yet", "%s `%s`" % (t["page"], t["name"]))
+    shared.append((t, state, state + (" except for " + ", ".join("`%s`" % w for w in waiting) if waiting else ""), now))
+
+# ---- with the program: checksum, list, line numbers, copied text
+checksum = None
+if program:
+    found = sorted(os.path.relpath(os.path.join(d, f), program) for d, _, fs in os.walk(program) for f in fs
+                   if "__pycache__" not in d and f.endswith((".py", ".cu", ".cuh")))
+    checksum = hashlib.sha256("".join(sorted(
+        hashlib.sha256(open(os.path.join(program, f), "rb").read()).hexdigest() + "\n" for f in found)).encode()).hexdigest()
+    recorded = re.search(r"\b[0-9a-f]{64}\b", read(os.path.join(ROOT, "README.md")))
+    if not recorded or recorded[0] != checksum:
+        problem("checksum of the program", "README.md has %s, the folder gives %s" % (recorded and recorded[0], checksum))
+    source = {f: read(os.path.join(program, f)).split("\n") for f in found}
+    for f in found:
+        if not f.endswith(".py"):
+            continue
+        defs = {}
+
+        def walk(node, above):
+            for c in ast.iter_child_nodes(node):
+                if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs[".".join(above + [c.name])] = min([c.lineno] + [d.lineno for d in c.decorator_list]), c.lineno, c.end_lineno
+                walk(c, above + [c.name] if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else above)
+        walk(ast.parse("\n".join(source[f])), [])
+        for n, (a, b, e) in defs.items():
+            r = all_names.get((f, n))
+            if not r:
+                problem("function of the program that is not in functions.json", "%s:%d %s" % (f, a, n))
+            elif not (r["lines"][0] in (a, b) and r["lines"][1] == e):
+                problem("wrong lines in functions.json", "%s %s: %s, program %d-%d" % (f, n, r["lines"], a, e))
+    for f, n in wanted:
+        s = pages.get(stem(f), {}).get(n)
+        if s and f not in source:
+            problem("source file missing in the program folder", f)
+        elif s:
+            last = re.sub(r"_[RC]{1,2}$", "", n.split(".")[-1])
+            if s[1] > len(source[f]) or not re.search(r"\b%s\b" % re.escape(last), "\n".join(source[f][max(0, s[0] - 3):s[1]])):
+                problem("the name does not stand in the cited lines", "%s `%s` (%d-%d)" % (f, n, s[0], s[1]))
+    whole = {re.sub(r"\s+", "", l).rstrip(";{") for f in source for l in source[f]}
+    whole = {l for l in whole if len(l) >= 18 and re.search(r"[=(+*<>\[]", l)}
+    for path in files("Audit", ".md") + files("Audit", ".lean") + files("Support", ".lean"):
+        text = read(os.path.join(ROOT, path))
+        for i, line in enumerate(text.split("\n"), 1):
+            for m in re.finditer(r"([\w./]+\.(?:py|cuh|cu)):(\d+(?:-\d+)?(?:, ?:?\d+(?:-\d+)?)*)", line):
+                if path.startswith("Support/"):
+                    continue
+                fit = [f for f in source if f == m[1] or f.endswith("/" + m[1])]
+                if not fit and (m[1].split("/")[0] in LIBRARIES or path == "Audit/Common/Assumptions.md"):
+                    continue                         # cited from the source of a library
+                top = max(map(int, re.findall(r"\d+", m[2])))
+                if not any(top <= len(source[f]) for f in fit):
+                    problem("cited lines that do not exist", "%s:%d: %s" % (path, i, m[0]))
+            pieces = [re.sub(r"^\s*(--|/--?|\||-|>)", "", line)] + re.findall(r"`([^`]+)`", line)
+            if any(re.sub(r"\s+", "", p).rstrip(";{") in whole for p in pieces):
+                problem("a line of the program is copied", "%s:%d" % (path, i))
+
+if "--read" in args:
+    for both in args[args.index("--read") + 1:]:                     # all names behind --read, FILE:FUNCTION each; so --read stands last
+        file, name = both.split(":")
+        hit = next((x for x in shared if (x[0]["page"], x[0]["name"]) == (file, name)), None)
+        if hit:
+            if hit[3]:
+                reviewed[both] = hit[3]
+            print("noted as read:" if hit[3] else "no theorem yet:", file, name); continue
+        if name not in pages.get(stem(file), {}):
+            print("no section on the page:", file, name); continue
+        reviewed["%s:%s" % (file, name)] = mark(pages[stem(file)][name][2], lean_of(file, name))
+        print("noted as read:", file, name, "(run ./check again for FUNCTIONS.md)")
+    with open(reviewed_path, "w") as f:
+        json.dump(reviewed, f, indent=0, sort_keys=True); f.write("\n")
+    sys.exit(0)
+
+# ---- FUNCTIONS.md
+flat = [r[1:] + (f,) for f in rows for r in rows[f]]
+states = ["proved here", "proved here except for points not in Lean", "proved here except for placeholders", STEP, "read", "theorem, second reading missing", "theorem without page",
+          "page with a proof by hand, no Lean", "page only", "not done"]
+groups = [("contract", lambda k: k == "contract"), ("short contract", lambda k: k == "short contract"), ("exact", lambda k: k == "exact"),
+          ("rounded operation", lambda k: k == "rounded operation"), ("others with a section", lambda k: k not in KINDS)]
+done = [r for r in flat if r[3] == "yes"]
+whole = sum(r[4].startswith("proved here") for r in done)
+steps = sum(r[4] == STEP for r in done)
+complete = ("**A Lean theorem for the function's contract: %d functions. One step a Lean theorem, the rest proved by hand and read twice: %d functions.** "
+            "The two are never added as \"proved\". %d functions have or are planned to have a theorem; unattached theorems: %d of %d. "
+            "Of the %d in the first number, %d still have a point not in Lean or a placeholder; what else a theorem leaves out is named on its page, under In Lean.") % (
+    whole, steps, sum(r[3] == "yes" or r[3].startswith("planned") for r in flat),
+    sum(x[1] == "proved here" for x in shared), len(shared), whole, sum(r[4].startswith("proved here except") for r in flat))
+out = ["# How far each function is", "", complete, "",
+       "Written by the script `check`; do not edit. It lists functions that do numerics. Glue is left out, and so are the functions that `functions.json` marks as planned without Lean. Exact functions do no rounding. The rounded operations of the card are standing assumptions "
+       "(`Audit/Common/Assumptions.md`) and need no proof.", "",
+       "- **proved here**: theorem in Lean and second reading done; what the theorem leaves out is named on the page, under In Lean. The script does not follow the functions that it calls; "
+       "the mark says nothing about them.",
+       "- **one step in Lean, rest by hand**: the Lean theorem, read twice, covers one step of the function only (LEAN_SCOPE.md says which). "
+       "The other conclusions stand on the proof by hand on the page, read twice. Such a function is not called proved here.",
+       "- **except for `name`**: the theorem uses a function that stands in Lean only as a placeholder, \"any result that its contract "
+       "allows\". That function has no Lean proof yet. In the first table such a theorem is counted under \"except for placeholders\", also if it "
+       "has points not in Lean.",
+       "- **supporting files**: the files under `Support/` that the theorem or its proof rests on, directly or through others. `ArithModel` is "
+       "the definition of the rounded arithmetic. The script follows the names in the Lean text; a file too many is possible, and a lemma that a "
+       "tactic finds without its name is not seen.",
+       "- **read**: exact function, page confirmed by the second reader, no Lean needed.",
+       "- **theorem, second reading missing**: nobody has yet compared the Lean definition with the program.",
+       "- **page with a proof by hand, no Lean**: the page gives an argument; no machine has checked it.",
+       "- A **hole** is an assumption that nobody supplies. A **fault** is a function that does not give what its callers need.", "",
+       "| state | " + " | ".join(g for g, _ in groups) + " |", "|---|" + "---|" * len(groups)]
+for s in states:
+    out.append("| %s | " % s + " | ".join(str(sum(1 for r in flat if r[4] == s and g(r[2]))) for _, g in groups) + " |")
+out.append("| all | " + " | ".join(str(sum(1 for r in flat if g(r[2]))) for _, g in groups) + " |")
+on_old = sum(1 for r in flat if r[3] == "yes" and r[7] != "none")
+doubtful = [f for f in listing["glue files with functions of high doubt"] if stem(f) not in pages]
+out += ["", "%d of the %d theorems rest on files under `Support/`." % (on_old, sum(1 for r in flat if r[3] == "yes")), "",
+        "Parts of a function stand with it, and have a row only if they have a section of their own.", "",
+        "**Glue is not \"checked\".** " + ("These files without a page hold functions that were judged doubtful. The doubt is about "
+        "lists and signs, not about rounding, and this repository does not settle it: " + ", ".join("`%s`" % f for f in doubtful) + "."
+        if doubtful else "This repository says nothing about functions without a page.")]
+out += ["", "## Unattached theorems (they belong to no source file)", "",
+        "Arguments that every run needs and that no single function of the program carries out. They are not counted in the table above. "
+        "The pages stand in `Audit/Common/`. Proved here: %d of %d." % (sum(x[1] == "proved here" for x in shared), len(shared)), "",
+        "| page | theorem | part of the page | state |", "|---|---|---|---|"]
+out += ["| `%s` | `%s` | %s | %s |" % (t["page"], t["name"], t["step"], shown) for t, _, shown, _ in shared]
+if problems:
+    out += ["", "**Problems found by the script:** " + "; ".join("%s: %d" % (k, len(v)) for k, v in problems.items()) + "."]
+out += ["", "Program: " + ("checksum compared in this run." if program else "not given in this run; checksum and line numbers were not tested.")]
+for f in sorted(rows):
+    out += ["", "## " + f, "", "| function | lines | kind | Lean theorem | state | points not in Lean, on the page | supporting files |", "|---|---|---|---|---|---|---|"]
+    out += ["| `%s` | %s | %s | %s | %s | %s | %s |" % (r[1:5] + (r[7], r[6], r[8])) for r in sorted(rows[f])]
+with open(os.path.join(ROOT, "FUNCTIONS.md"), "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+
+# ---- LEAN_SCOPE.md
+has = {(r[-1], r[0]) for r in flat if r[3] == "yes"}
+chosen = [r for r in listing["functions"] if r.get("lean", "no") != "no" and (r["class"] != "rounded operation" or (r["file"], r["name"]) in has)]
+count = collections.Counter("part" if (r["file"], r["name"]) in ONE_STEP_TOO else r["lean"] for r in chosen)
+out = ["# Which functions get Lean", "", complete, "", "Written by the script `check` from `functions.json`; do not edit.", "",
+       "A function gets Lean only if at least one of these is true:", "",
+       "1. It rounds, or its result is an enclosure, a bound, or an allowance for rounding, overflow or lost small numbers.",
+       "2. It is exact arithmetic on which such a bound rests.",
+       "3. It carries an inequality or an identity that turns numbers into the bound.", "",
+       "A function that is not named here gets no Lean. If a proof needs something from such a function, the statement has it as an assumption in "
+       "plain sight. Of a function that is partly glue only the step named here gets Lean.", "",
+       "| | functions |", "|---|---|", "| Lean for the function | %d |" % count["yes"], "| Lean for one step | %d |" % count["part"],
+       "| theorem is there | %d |" % sum(1 for r in chosen if (r["file"], r["name"]) in has)]
+out += ["", "## Unattached theorems (they belong to no source file)", "",
+        "`Common/CellForm` and `Common/ExteriorForm` are exact mathematics: the matrices of the cells and the tests "
+        "outside show something about the energy form only because of them. `Common/Lengths` bounds the rows of the pairings, so that the radii pay for "
+        "squares that the card loses near 0. They are not in the counts above. Listed in `shared.json`; there: %d of %d." % (sum(bool(x[3]) for x in shared), len(shared)), "",
+        "| page | theorem | part of the page | what is proved |", "|---|---|---|---|"]
+out += ["| `%s` | `%s` | %s | %s |" % (t["page"], t["name"], t["step"] + (", done" if now else ""), t["what"].replace("|", "\\|")) for t, _, _, now in shared]
+for f in sorted({r["file"] for r in chosen}):
+    out += ["", "## " + f, "", "| function | lines | Lean | what is proved, or which step |", "|---|---|---|---|"]
+    out += ["| `%s` | %d-%d | %s | %s |" % (r["name"], *r["lines"], {"yes": "yes", "part": "one step"}["part" if (f, r["name"]) in ONE_STEP_TOO else r["lean"]] +
+            (", done" if (f, r["name"]) in has else ""), (ONE_STEP_TOO.get((f, r["name"])) or r.get("lean step") or r["lean why"]).replace("|", "\\|"))
+            for r in sorted((r for r in chosen if r["file"] == f), key=lambda r: r["lines"])]
+with open(os.path.join(ROOT, "LEAN_SCOPE.md"), "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+
+print("%d rows in FUNCTIONS.md" % len(flat), "" if not checksum else "  program " + checksum)
+for k, v in problems.items():
+    print("\n%s: %d" % (k, len(v)))
+    for x in v if "--all" in args else v[:10]:
+        print("   ", x)
+print("\nno problem found" if not problems else "")
+sys.exit(1 if problems else 0)

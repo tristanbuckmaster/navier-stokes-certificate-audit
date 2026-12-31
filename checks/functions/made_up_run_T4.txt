@@ -1,0 +1,28 @@
+item | wanted | seen |
+sum of functions_checked.py | f94be44f43af147f... | f94be44f43af147f... | OK
+sum of cublas_checked.py | 64a4f7b509025807... | 64a4f7b509025807... | OK
+nvcc compiles the kernel; the made-up units run without the check | exit 0, 7 units stored | exit 0, 7 units stored; the kernel of the check compiled by nvcc: 4.3 s | OK
+self-test | exit 0, 3 verdict lines | exit 0, 3 verdict lines | OK
+self-test: functions tried, each planted wrong value refused | 22 functions, 0 not refused | 22 functions, 0 not refused | OK
+foreign versions are refused (no wrapper) | exit 2, HOLD, 1 texts | exit 2, HOLD, all texts | OK
+unit of a count stage passes, arrays equal | exit 0, no hold, 5 texts | exit 0, no hold, all texts | OK
+count stage: planted wrong values | at least 19 functions, 0 not refused | 19 functions, 0 not refused | OK
+unit of a plain stage passes, arrays equal | exit 0, no hold, 5 texts | exit 0, no hold, all texts | OK
+plain stage: planted wrong values | at least 16 functions, 0 not refused | 16 functions, 0 not refused | OK
+unit with operations in place passes, arrays equal | exit 0, no hold, 5 texts | exit 0, no hold, all texts | OK
+in place: product, power, modulus seen; planted wrong values | cmul, modulus, pow; 0 not refused | cmul, modulus, pow; 0 not refused | OK
+functions called in the three units together (atan2 has no line in the script's table: self-test only) | all 22 but atan2 | 21, without atan2 | OK
+changed stored array is reported | exit 1, no hold, 2 texts | exit 1, no hold, all texts | OK
+wrong function value is refused though the arrays are equal | exit 1, no hold, 3 texts | exit 1, no hold, all texts | OK
+exception in the program | exit 1, HOLD, 3 texts | exit 1, HOLD, all texts | OK
+card memory runs out | exit 1, no hold, 3 texts | exit 1, no hold, all texts | OK
+overhead ratio (a number to read, no limit) | printed | unit 8.28 s with the check, 6.11 s without: ratio 1.36; by the clock inside the script 2.54 s in the check: ratio 1.44 | OK
+
+card Tesla T4, 1 visible, 15.6 GB; versions: Python 3.13.18, NumPy 2.4.6, PyTorch 2.14.1+cu130, CUDA of PyTorch 13.0, python-flint 0.9.0, FLINT 3.6.0, Triton 3.8.0
+200 s in all
+
+Not tested here: the real program, its data and the size of its units; the versions of Python, PyTorch and CUDA that the
+real jobs use (they were let through by the wrapper, see the lines WRAPPER); --products yes; the check of the program's
+own checksum; the program's own compiled kernels; the job script itself, but for the tests copied into hold_rule.sh.
+
+ALL 18 ITEMS AS WANTED on the card named above: the unit flow of the script works with a made-up program. This settles nothing about real data.

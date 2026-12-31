@@ -1,0 +1,25 @@
+Output of checks/run_numbers.py on the data of the certified run (list of sums 3f7a335b...), 31 December 2026, exit status 0.
+No run folder was given: the oversampling 10 is the one in the options of the program, not compared with the record of the run.
+Note added after the run: the number for the rows M counts each port once, so it is not a strict upper bound; see LIMITS.md, row 41.
+
+read: 2548 cell models, 1334 files of cell columns, 75799 port files; l_star 78, oversampling 10
+
+| quantity | value | bound | where | verdict |
+|---|---|---|---|---|
+| largest real or imaginary part (modulus) of a coefficient of W (77484 arrays) | 1047.97 | <= 8.98847e+307 (half the largest double) | cell 2_3_2, label (0,0) | within |
+| largest real or imaginary part (modulus) of a coefficient of O (77484 arrays) | 72.8174 | <= 8.98847e+307 (half the largest double) | cell 15_11_17, label (0,0) | within |
+| largest real or imaginary part (modulus) of a coefficient of S (77484 arrays) | 31.2287 | <= 8.98847e+307 (half the largest double) | cell 14_5_2, label (0,0) | within |
+| largest real or imaginary part (modulus) of a coefficient of G (77484 arrays) | 33.8674 | <= 8.98847e+307 (half the largest double) | cell 15_37_6, label (0,0) | within |
+| coefficient parts that are not finite | 0 | 0 | all cell models | within |
+| largest number of labels K of a cell model | 469 | < 2^20 | cell 15_31_3 | within |
+| largest degree d | 32 | <= 100 | cell 3_4_2 | within |
+| largest 9*K*N, N = 10*(d+2) (SmallProducts) | 751140 | <= 2000000 | cell 15_33_4 (K=321, d=24) | within |
+| largest 9*K*(d+1) (SmallProducts) | 72225 | <= 2000000 | cell 15_33_4 (K=321, d=24) | within |
+| rows M of a product of a cell form, bound from the data | 23727300 | <= 2^31-16 | cell 15_36_5 (labels<=12584, Q=9, columns<=31628) | within |
+| n*m in projected_bound, largest J times m=19 | 589 | <= 1000000 | cell 15_38_5 | within |
+| largest J | 31 | < 2^31 | cell 15_38_5 | within |
+| largest degree Q (q = 6) | 11 | <= 100 | cell 2_0_3 | within |
+| sum of 2J+1 over the cells (parts of a front) | 44716 | <= 2^20 | 2548 cells | within |
+
+Rows M: an upper bound, not a count of the calls: labels x (unknowns and test fields per label) + hold and port columns.
+Not read here: the orders of the fronts and the number of pairs (cell, label) of projected_bound.
